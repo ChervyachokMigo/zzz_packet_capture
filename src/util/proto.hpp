@@ -28,7 +28,7 @@ namespace util {
 						printUFS(nested, indent + 2);
 						debug::log("{}}}", pad);
 					} else {
-						if (utf8::is_valid(s)) {
+						if (utf8::is_valid(s.begin(), s.end())) {
 							debug::log("{}{}: \"{}\"", pad, num, s);
 						} else {
 							debug::print("{}{}: ", pad, num, s.size());

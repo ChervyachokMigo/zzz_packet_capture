@@ -39,6 +39,11 @@ namespace ui {
 
 			// crypto::xorpad::initialSeed = std::stoull(serialization::Datamine::get().xorSeeds.at("Europe"), nullptr, 16);
 			// pcap.loadCapturePacketsFromFile();
+			pcap.exportSettings = &exportSettings;
+			auto &datamine = serialization::Datamine::get();
+			if (auto it = datamine.xorSeeds.find("Europe"); it != datamine.xorSeeds.end()) {
+				crypto::xorpad::initialSeed = std::stoull(it->second, nullptr, 16);
+			}
 			onEventUpdate = pcap.onEventUpdate.observe([this]() {
 				setState();
 			});
@@ -104,6 +109,12 @@ namespace ui {
 		auto task = std::thread([this]() {
 			serialization::NanokaData::get();
 			serialization::Datamine::get();
+			pcap.exportSettings = &exportSettings;
+			auto &datamine = serialization::Datamine::get();
+			if (auto it = datamine.xorSeeds.find("Europe"); it != datamine.xorSeeds.end()) {
+				crypto::xorpad::initialSeed = std::stoull(it->second, nullptr, 16);
+			}
+
 			serialization::Proto::get();
 			setState([&]() {
 				isLoading = false;
@@ -237,24 +248,57 @@ namespace ui {
 									},
 								},
 							},
+							Expander{
+								.title = "Capture file",
+								.subtitle = std::format("Packets in memory: {}", pcap.capturedPackets.packets.size()),
+								.action = Row{
+									.widget{
+										.width = Size::Wrap,
+									},
+									.crossAxisAlignment = Flex::Alignment::center,
+									.spacing = 4.f,
+									.children{
+										Button{
+											.disabled = isCapturing || pcap.capturedPackets.packets.empty(),
+											.onClick = [this]() {
+												pcap.storeCapturePacketsToFile();
+												setState();
+											},
+											.child = "Save to file",
+										},
+										Button{
+											.disabled = isCapturing,
+											.onClick = [this]() {
+												pcap.loadCapturePacketsFromFile();
+												setState();
+											},
+											.child = "Load from file",
+										},
+									},
+								},
+							},
 							ui::ExportSettings{
 								.exportSettings = exportSettings,
 							},
 							Expander{
-								.title = "Export results",
+								.title = "Export bases (JSON)",
+								.subtitle = std::format("Captured bases: {}", pcap.baseTracker.buildReport().bases.size()),
 								.action = Button{
 									.onClick = [this]() {
-										auto zod = Serialization::Zod::IZOD::fromPcap(pcap, exportSettings);
-										auto json = glz::write_json(zod);
-										if (!json) {
-											debug::log("Failed to serialize ZOD: {}", static_cast<int>(json.error()));
+										auto report = pcap.baseTracker.buildReport();
+										std::string json;
+										if (glz::write<glz::opts{.prettify = true}>(report, json)) {
+											debug::log("Failed to serialize bases JSON");
 											return;
 										}
-										Clipboard::of(this).set(*json);
+										std::ofstream f("all_bases_report.json", std::ios::binary);
+										f << json;
+										Clipboard::of(this).set(json);
 									},
-									.child = "Copy to clipboard",
+									.child = "Save & Copy JSON",
 								},
 							},
+
 						},
 					},
 				},
@@ -348,6 +392,55 @@ namespace ui {
 						}(),
 					},
 				},
+				TopNav::Page{
+					.name = "Bases",
+					.icon = pcap.baseTracker.historyByBase.empty()
+							? Child{}
+							: FontIcon{
+									.font = FontStore::defaultIconsFilled,
+									.color = Theme::of(element).accent,
+									.icon = 0xe86c,
+								},
+					.badge = std::format("{}", pcap.baseTracker.buildReport().bases.size()),
+					.content = ScrollView{
+						.key = IndexKey(4),
+						.scrollWidget{.padding = 8.f},
+						.spacing = 8.f,
+						.children = [&]() {
+							Children ret;
+							auto report = pcap.baseTracker.buildReport();
+							for (const auto &base : report.bases) {
+								ret.emplace_back(
+									Expander{
+										.title = std::format("Base #{} {}", base.base_id, base.base_name),
+										.subtitle = std::format("Members: {} | History records: {}", base.member_count, base.records_count),
+										.content = Column{
+											.spacing = 4.f,
+											.children = [&]() {
+												Children rows;
+												for (const auto &rec : base.history) {
+													std::string valStr = rec.coins.has_value()
+														? std::format("{} coins ({})", *rec.coins, rec.stage_name.value_or(""))
+														: (rec.top_percent.has_value()
+															? std::format("{} pts (top {:.2f}%)", rec.score.value_or(0), *rec.top_percent)
+															: std::format("{} pts", rec.score.value_or(0)));
+													rows.emplace_back(
+														Text{
+															.text = std::format("[{}] {} ({}) | {} | {}", rec.datetime, rec.nickname, rec.uid, rec.mode, valStr),
+														}
+													);
+												}
+												return rows;
+											}(),
+										},
+									}
+								);
+							}
+							return ret;
+						}(),
+					},
+				},
+
 			},
 		};
 	}

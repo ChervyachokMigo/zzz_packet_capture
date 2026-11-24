@@ -186,6 +186,18 @@ namespace ui {
 							},
 						},
 					},
+					ExpanderItem{
+						.icon = ToggleSwitch{
+							.active = widget->exportSettings.exportBases,
+							.statePosition = ToggleSwitch::StatePosition::None,
+							.onToggle = [this](bool val) {
+								setState([&]() {
+									widget->exportSettings.exportBases = val;
+								});
+							},
+						},
+						.title = "Bases",
+					},
 				},
 			},
 		};

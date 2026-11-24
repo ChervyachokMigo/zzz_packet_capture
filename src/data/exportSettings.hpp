@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 
 namespace data {
 	struct ExportSettings {
@@ -8,8 +9,9 @@ namespace data {
 		uint8_t minEngineLevel = 0;
 		uint8_t minAgentRarity = 4;
 		uint8_t minAgentLevel = 0;
-		bool exportDiscs = true;
-		bool exportAgents = true;
-		bool exportEngines = true;
+		bool exportDiscs = false;
+		bool exportAgents = false;
+		bool exportEngines = false;
+		bool exportBases = true;
 	};
 }// namespace data

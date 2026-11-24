@@ -1,8 +1,9 @@
 #pragma once
-
+#include <cstring>
 #include "../crypto/session.hpp"
 #include "../crypto/xorProtoFields.hpp"
 #include "../data/agent.hpp"
+#include "../data/base.hpp"
 #include "../data/disc.hpp"
 #include "../data/engine.hpp"
 #include "../kcp/kcp.hpp"
@@ -28,17 +29,65 @@
 #endif
 #include <ranges>
 #include <thread>
-
-
-// #include "util/proto.hpp"
-
+#include "../data/base.hpp"
+#include "../data/exportSettings.hpp"
+#include <filesystem>
+#include "util/proto.hpp"
+namespace pcap_json {
+    struct PacketJson {
+        serialization::Direction direction;
+        int64_t timestamp;
+        std::string data;
+    };
+    struct SessionJson {
+        std::optional<uint64_t> serverRandKey;
+        std::optional<uint64_t> clientRandKey;
+        std::optional<uint64_t> sessionKey;
+        std::optional<uint64_t> initialSeed;
+        bool sessionPadReady = false;
+        std::string sessionPad; // hex, empty if !sessionPadReady
+    };
+    struct PacketListJson {
+        std::vector<PacketJson> packets;
+        SessionJson session;
+    };
+}
+namespace {
+	inline std::string hexEncode(std::span<const uint8_t> data) {
+		static constexpr char d[] = "0123456789abcdef";
+		std::string out(data.size() * 2, '\0');
+		for (size_t i = 0; i < data.size(); ++i) {
+			out[i*2]   = d[data[i] >> 4];
+			out[i*2+1] = d[data[i] & 0x0F];
+		}
+		return out;
+	}
+	inline std::vector<uint8_t> hexDecode(std::string_view hex) {
+		auto nib = [](char c) -> uint8_t {
+			if (c >= '0' && c <= '9') return c - '0';
+			if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+			if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+			return 0;
+		};
+		std::vector<uint8_t> out(hex.size() / 2);
+		for (size_t i = 0; i + 1 < hex.size(); i += 2)
+			out[i/2] = (nib(hex[i]) << 4) | nib(hex[i+1]);
+		return out;
+	}
+	struct PacketJson     { serialization::Direction direction; int64_t timestamp; std::string data; };
+	struct PacketListJson { std::vector<PacketJson> packets; };
+}
 struct Pcap {
 	serialization::PacketList capturedPackets;
 	std::vector<std::shared_ptr<google::protobuf::UnknownFieldSet>> parsedPackets;
 	std::vector<data::DiscInfo> discs;
 	std::vector<data::WeaponInfo> engines;
 	std::vector<data::AgentInfo> agents;
+	data::BaseTracker baseTracker{};
+	const data::ExportSettings *exportSettings = nullptr;
 	crypto::Session session{};
+	bool sessionFromFile = false; // true → сбросить при следующем listen()
+
 	KCP::KCP kcp{};
 	squi::VoidObservable onEventUpdate{};
 
@@ -50,40 +99,80 @@ struct Pcap {
 	std::jthread captureThread;
 
 	inline void storeCapturePacketsToFile() {
-		std::ofstream file("captured_packets.json");
-		if (!file.is_open()) {
-			debug::log("Failed to open file for writing.");
-			return;
-		}
+		pcap_json::PacketListJson json;
+		json.packets.reserve(capturedPackets.packets.size());
+		for (const auto &p : capturedPackets.packets)
+			json.packets.push_back({p.direction, p.timestamp, hexEncode(p.data)});
+
+		// --- session state ---
+		json.session.serverRandKey = session.serverRandKey;
+		json.session.clientRandKey = session.clientRandKey;
+		json.session.sessionKey    = session.sessionKey;
+		json.session.initialSeed   = crypto::xorpad::initialSeed;
+		json.session.sessionPadReady = session.sessionPadReady;
+		if (session.sessionPadReady)
+			json.session.sessionPad = hexEncode(std::span<const uint8_t>{session.sessionPad});
+
 		std::string buffer;
-		auto ec = glz::write_json(capturedPackets, buffer);
-		if (ec) {
-			debug::log("Failed to serialize packets: {}", static_cast<int>(ec));
+		if (auto ec = glz::write_json(json, buffer)) {
+			debug::log("Failed to serialize packets: {}", (int)ec);
 			return;
 		}
-		file << buffer;
-		debug::log("Captured packets stored to captured_packets.json");
-		file.close();
+		std::ofstream file("captured_packets.json", std::ios::binary);
+		if (!file) { debug::log("Failed to open file for writing."); return; }
+		file.write(buffer.data(), (std::streamsize)buffer.size());
+		debug::log("Captured packets stored ({} packets, sessionPadReady={})",
+		           json.packets.size(), json.session.sessionPadReady);
 	}
 
 	inline void loadCapturePacketsFromFile() {
-		std::ifstream file("captured_packets.json");
-		if (!file.is_open()) {
-			debug::log("Failed to open file for reading.");
+		std::ifstream file("captured_packets.json", std::ios::binary);
+		if (!file) { debug::log("Failed to open file for reading."); return; }
+		std::string buffer((std::istreambuf_iterator<char>(file)), {});
+		pcap_json::PacketListJson json;
+		if (auto ec = glz::read_json(json, buffer)) {
+			debug::log("Failed to deserialize packets: {}", (int)ec);
 			return;
 		}
-		std::string buffer((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-		auto ec = glz::read_json(capturedPackets, buffer);
-		if (ec) {
-			debug::log("Failed to deserialize packets: {}", static_cast<int>(ec));
-			return;
-		}
-		debug::log("Captured packets loaded from captured_packets.json");
-		file.close();
 
-		for (const auto &packet: capturedPackets.packets) {
-			processPacket(packet.data, packet.timestamp, packet.direction);
+		// --- restore session BEFORE feeding packets ---
+		if (json.session.initialSeed)
+			crypto::xorpad::initialSeed = *json.session.initialSeed;
+
+		session = crypto::Session{};
+		session.serverRandKey = json.session.serverRandKey;
+		session.clientRandKey = json.session.clientRandKey;
+		session.sessionKey    = json.session.sessionKey;
+		if (json.session.sessionPadReady) {
+			auto padBytes = hexDecode(json.session.sessionPad);
+			if (padBytes.size() == crypto::xorpad::size) {
+				std::memcpy(session.sessionPad.data(), padBytes.data(), padBytes.size());
+				session.sessionPadReady = true;
+			} else {
+				debug::log("captured: bad sessionPad size {}", padBytes.size());
+			}
 		}
+		sessionFromFile = true; // ← вот это
+
+		// --- reset everything that accumulates during processing ---
+		kcp = KCP::KCP{};
+		discs.clear();
+		engines.clear();
+		agents.clear();
+		baseTracker = data::BaseTracker{};
+		parsedPackets.clear();
+		capturedPackets.packets.clear();
+
+		for (const auto &p : json.packets)
+			capturedPackets.packets.push_back({p.direction, p.timestamp, hexDecode(p.data)});
+
+		debug::log("Captured packets loaded ({} packets, server_rand_key={}, sessionPadReady={})",
+		           capturedPackets.packets.size(),
+		           session.serverRandKey.has_value(),
+		           session.sessionPadReady);
+
+		for (const auto &p : capturedPackets.packets)
+			processPacket(p.data, p.timestamp, p.direction);
 	}
 
 	inline void processMessageBody(std::span<const uint8_t> messageBytes, int64_t unixSeconds) {
@@ -124,9 +213,38 @@ struct Pcap {
 		}
 		crypto::xorProtoFields(*fields, serialization::Proto::get().getEntryById(messageHeader.commandId));
 		debug::log("cmd {} ({} bytes):", messageHeader.commandId, decrypted.size());
+		// if (messageHeader.commandId != datamine.cmdGetEquipDataScRsp &&
+		//     messageHeader.commandId != datamine.cmdGetWeaponDataScRsp &&
+		//     messageHeader.commandId != datamine.cmdGetAvatarDataScRsp) {
+		// 	util::printUFS(*fields);
+		// }
 		parsedPackets.emplace_back(fields);
 
-		if (messageHeader.commandId == datamine.cmdGetEquipDataScRsp) {
+
+
+		
+		const bool canParseBases = !exportSettings || exportSettings->exportBases;
+		const bool canParseDiscs = !exportSettings || exportSettings->exportDiscs;
+		const bool canParseEngines = !exportSettings || exportSettings->exportEngines;
+		const bool canParseAgents = !exportSettings || exportSettings->exportAgents;
+
+		if (canParseBases) {
+			baseTracker.collectNicknames(*fields);
+
+			if (messageHeader.commandId == 275) {
+				baseTracker.parseBaseMembersPacket(*fields);
+				onEventUpdate.notify();
+			} else if (messageHeader.commandId == 5945) {
+				baseTracker.parseBaseRequestPacket(*fields);
+			} else if (messageHeader.commandId == 7835) {
+				if (baseTracker.parseBaseHistoryPacket(*fields)) {
+					onEventUpdate.notify();
+				}
+			}
+
+		}
+
+		if (canParseDiscs &&  messageHeader.commandId == datamine.cmdGetEquipDataScRsp) {
 			// util::printUFS(*fields);
 			for (int i = 0; i < fields->field_count(); ++i) {
 				const auto &f = fields->field(i);
@@ -138,9 +256,10 @@ struct Pcap {
 			}
 			onEventUpdate.notify();
 			debug::log("  decoded {} discs", discs.size());
+			
 		}
 
-		if (messageHeader.commandId == datamine.cmdGetWeaponDataScRsp) {
+		if (canParseEngines && messageHeader.commandId == datamine.cmdGetWeaponDataScRsp) {
 			// util::printUFS(*fields);
 			for (int i = 0; i < fields->field_count(); ++i) {
 				const auto &f = fields->field(i);
@@ -153,7 +272,7 @@ struct Pcap {
 			debug::log("  decoded {} weapons", engines.size());
 		}
 
-		if (messageHeader.commandId == datamine.cmdGetAvatarDataScRsp) {
+		if (canParseAgents && messageHeader.commandId == datamine.cmdGetAvatarDataScRsp) {
 			// util::printUFS(*fields);
 			for (int i = 0; i < fields->field_count(); ++i) {
 				const auto &f = fields->field(i);
@@ -196,6 +315,16 @@ struct Pcap {
 
 	inline void listen() {
 		if (captureThread.joinable()) return;
+
+		// Если сессия пришла из Load — она от прошлого логина и для нового
+		// захвата бесполезна (а то и вредна). Сбрасываем, чтобы login-пакеты
+		// заново извлекли server_rand_key и вывели sessionPad.
+		if (sessionFromFile) {
+			session = crypto::Session{};
+			kcp = KCP::KCP{};
+			sessionFromFile = false;
+			debug::log("listen: dropped replayed session, starting fresh");
+		}
 
 #ifdef _WIN32
 		device = std::make_unique<pcap::PktMonDevice>();
@@ -280,6 +409,17 @@ struct Pcap {
 		device = nullptr;
 #endif
 		debug::log("Capture stopped");
-		// this->storeCapturePacketsToFile();
+		storeCapturePacketsToFile(); // сохраняем пакеты + сессию для реплея
+
+		if (!exportSettings || exportSettings->exportBases) {
+			auto baseReport = baseTracker.buildReport();
+			std::string baseJson;
+			if (!glz::write<glz::opts{.prettify = true}>(baseReport, baseJson)) {
+				std::ofstream bf("all_bases_report.json", std::ios::binary);
+				bf << baseJson;
+				debug::log("Bases report stored to all_bases_report.json ({} bases)", baseReport.bases.size());
+			}
+		}
+
 	}
 };

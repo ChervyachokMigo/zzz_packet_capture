@@ -1,0 +1,8 @@
+cmake -B build -G "Ninja Multi-Config"
+cmake --build build --config Release
+
+cd /d C:\cpp_prj\zzz
+rmdir /s /q build
+cmake -B build -DVCPKG_TARGET_TRIPLET=x64-windows-static -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+cmake --build build --config Release
