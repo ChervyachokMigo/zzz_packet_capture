@@ -243,36 +243,7 @@ namespace ui {
 													isCapturing = !isCapturing;
 												});
 											},
-											.child = isCapturing ? "Capturing..." : "Start capture",
-										},
-									},
-								},
-							},
-							Expander{
-								.title = "Capture file",
-								.subtitle = std::format("Packets in memory: {}", pcap.capturedPackets.packets.size()),
-								.action = Row{
-									.widget{
-										.width = Size::Wrap,
-									},
-									.crossAxisAlignment = Flex::Alignment::center,
-									.spacing = 4.f,
-									.children{
-										Button{
-											.disabled = isCapturing || pcap.capturedPackets.packets.empty(),
-											.onClick = [this]() {
-												pcap.storeCapturePacketsToFile();
-												setState();
-											},
-											.child = "Save to file",
-										},
-										Button{
-											.disabled = isCapturing,
-											.onClick = [this]() {
-												pcap.loadCapturePacketsFromFile();
-												setState();
-											},
-											.child = "Load from file",
+											.child = isCapturing ? "Stop and Save" : "Start",
 										},
 									},
 								},
