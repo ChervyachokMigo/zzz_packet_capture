@@ -2,10 +2,7 @@
 #include <cstring>
 #include "../crypto/session.hpp"
 #include "../crypto/xorProtoFields.hpp"
-#include "../data/agent.hpp"
 #include "../data/base.hpp"
-#include "../data/disc.hpp"
-#include "../data/engine.hpp"
 #include "../kcp/kcp.hpp"
 #include "../kcp/messageHeader.hpp"
 #include "../serialization/datamine.hpp"
@@ -30,7 +27,6 @@
 #include <ranges>
 #include <thread>
 #include "../data/base.hpp"
-#include "../data/exportSettings.hpp"
 #include <filesystem>
 #include "util/proto.hpp"
 namespace pcap_json {
@@ -80,11 +76,7 @@ namespace {
 struct Pcap {
 	serialization::PacketList capturedPackets;
 	std::vector<std::shared_ptr<google::protobuf::UnknownFieldSet>> parsedPackets;
-	std::vector<data::DiscInfo> discs;
-	std::vector<data::WeaponInfo> engines;
-	std::vector<data::AgentInfo> agents;
 	data::BaseTracker baseTracker{};
-	const data::ExportSettings *exportSettings = nullptr;
 	crypto::Session session{};
 	bool sessionFromFile = false; // true → сбросить при следующем listen()
 
@@ -156,9 +148,6 @@ struct Pcap {
 
 		// --- reset everything that accumulates during processing ---
 		kcp = KCP::KCP{};
-		discs.clear();
-		engines.clear();
-		agents.clear();
 		baseTracker = data::BaseTracker{};
 		parsedPackets.clear();
 		capturedPackets.packets.clear();
@@ -220,70 +209,18 @@ struct Pcap {
 		// }
 		parsedPackets.emplace_back(fields);
 
-
-
-		
-		const bool canParseBases = !exportSettings || exportSettings->exportBases;
-		const bool canParseDiscs = !exportSettings || exportSettings->exportDiscs;
-		const bool canParseEngines = !exportSettings || exportSettings->exportEngines;
-		const bool canParseAgents = !exportSettings || exportSettings->exportAgents;
-
-		if (canParseBases) {
-			baseTracker.collectNicknames(*fields);
-
-			if (messageHeader.commandId == 275) {
-				baseTracker.parseBaseMembersPacket(*fields);
+		baseTracker.collectNicknames(*fields);
+		if (messageHeader.commandId == 275) {
+			baseTracker.parseBaseMembersPacket(*fields);
+			onEventUpdate.notify();
+		} else if (messageHeader.commandId == 5945) {
+			baseTracker.parseBaseRequestPacket(*fields);
+		} else if (messageHeader.commandId == 7835) {
+			if (baseTracker.parseBaseHistoryPacket(*fields)) {
 				onEventUpdate.notify();
-			} else if (messageHeader.commandId == 5945) {
-				baseTracker.parseBaseRequestPacket(*fields);
-			} else if (messageHeader.commandId == 7835) {
-				if (baseTracker.parseBaseHistoryPacket(*fields)) {
-					onEventUpdate.notify();
-				}
 			}
-
 		}
-
-		if (canParseDiscs &&  messageHeader.commandId == datamine.cmdGetEquipDataScRsp) {
-			// util::printUFS(*fields);
-			for (int i = 0; i < fields->field_count(); ++i) {
-				const auto &f = fields->field(i);
-				if (f.number() != datamine.equipData.discs) continue;
-				google::protobuf::UnknownFieldSet nested;
-				if (nested.ParseFromString(f.length_delimited())) {
-					discs.push_back(data::DiscInfo::fromUFS(nested));
-				}
-			}
-			onEventUpdate.notify();
-			debug::log("  decoded {} discs", discs.size());
-			
-		}
-
-		if (canParseEngines && messageHeader.commandId == datamine.cmdGetWeaponDataScRsp) {
-			// util::printUFS(*fields);
-			for (int i = 0; i < fields->field_count(); ++i) {
-				const auto &f = fields->field(i);
-				if (f.number() != datamine.weaponData.weapons) continue;
-				google::protobuf::UnknownFieldSet nested;
-				if (nested.ParseFromString(f.length_delimited()))
-					engines.push_back(data::WeaponInfo::fromUFS(nested));
-			}
-			onEventUpdate.notify();
-			debug::log("  decoded {} weapons", engines.size());
-		}
-
-		if (canParseAgents && messageHeader.commandId == datamine.cmdGetAvatarDataScRsp) {
-			// util::printUFS(*fields);
-			for (int i = 0; i < fields->field_count(); ++i) {
-				const auto &f = fields->field(i);
-				if (f.number() != datamine.agentData.agents) continue;
-				google::protobuf::UnknownFieldSet nested;
-				if (nested.ParseFromString(f.length_delimited()))
-					agents.push_back(data::AgentInfo::fromUFS(nested));
-			}
-			onEventUpdate.notify();
-			debug::log("  decoded {} avatars", agents.size());
-		}
+		
 	}
 
 	inline void processPacket(std::span<const uint8_t> data, int64_t unixSeconds, serialization::Direction direction) {
@@ -411,14 +348,12 @@ struct Pcap {
 		debug::log("Capture stopped");
 		storeCapturePacketsToFile(); // сохраняем пакеты + сессию для реплея
 
-		if (!exportSettings || exportSettings->exportBases) {
-			auto baseReport = baseTracker.buildReport();
-			std::string baseJson;
-			if (!glz::write<glz::opts{.prettify = true}>(baseReport, baseJson)) {
-				std::ofstream bf("all_bases_report.json", std::ios::binary);
-				bf << baseJson;
-				debug::log("Bases report stored to all_bases_report.json ({} bases)", baseReport.bases.size());
-			}
+		auto baseReport = baseTracker.buildReport();
+		std::string baseJson;
+		if (!glz::write<glz::opts{.prettify = true}>(baseReport, baseJson)) {
+			std::ofstream bf("all_bases_report.json", std::ios::binary);
+			bf << baseJson;
+			debug::log("Bases report stored to all_bases_report.json ({} bases)", baseReport.bases.size());
 		}
 
 	}

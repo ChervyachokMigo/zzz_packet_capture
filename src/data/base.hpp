@@ -150,7 +150,7 @@ namespace data {
 		std::map<uint32_t, std::map<uint64_t, BaseMember>> membersByBase;
 		std::map<uint32_t, std::vector<BaseHistoryEntry>> historyByBase;
 		std::map<uint32_t, std::set<std::tuple<uint64_t, uint32_t, uint64_t, uint32_t>>> seenRecords;
-
+		std::set<uint32_t> ignoredBaseIds;
 		void collectNicknames(const google::protobuf::UnknownFieldSet &ufs) {
 			uint64_t uid1 = 0, uid3 = 0;
 			std::string str2, str4, str5;
@@ -213,13 +213,13 @@ namespace data {
 						}
 					}
 				}
-				if (baseId > 0 && !parsedMembers.empty()) {
-					if (!bName.empty()) baseNames[baseId] = bName;
-					else baseNames.try_emplace(baseId, "");
-					for (auto &m : parsedMembers) {
-						if (auto it = nicknames.find(m.uid); it != nicknames.end()) m.nickname = it->second;
-						membersByBase[baseId][m.uid] = std::move(m);
-					}
+				if (baseId == 0 || parsedMembers.empty()) continue;
+				if (ignoredBaseIds.contains(baseId)) continue;
+				if (!bName.empty()) baseNames[baseId] = bName;
+				else baseNames.try_emplace(baseId, "");
+				for (auto &m : parsedMembers) {
+					if (auto it = nicknames.find(m.uid); it != nicknames.end()) m.nickname = it->second;
+					membersByBase[baseId][m.uid] = std::move(m);
 				}
 			}
 		}
@@ -276,6 +276,7 @@ namespace data {
 					baseEntry.mode = std::format("Режим {}", modeId);
 				}
 				for (uint32_t bid : targetBases) {
+					if (ignoredBaseIds.contains(bid)) continue;
 					auto key = std::make_tuple(uid, seq, ts, modeId);
 					if (seenRecords[bid].contains(key)) continue;
 					seenRecords[bid].insert(key);
@@ -297,6 +298,7 @@ namespace data {
 			for (const auto &[bid, _] : membersByBase) allBaseIds.insert(bid);
 			for (const auto &[bid, _] : historyByBase) allBaseIds.insert(bid);
 			for (uint32_t bid : allBaseIds) {
+				if (ignoredBaseIds.contains(bid)) continue;
 				BaseInfo info{ .base_id = bid, .base_name = baseNames.contains(bid) ? baseNames.at(bid) : "" };
 				if (auto mit = membersByBase.find(bid); mit != membersByBase.end()) {
 					for (const auto &[uid, m] : mit->second) {

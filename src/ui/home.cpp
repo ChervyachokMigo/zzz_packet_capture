@@ -1,10 +1,10 @@
+#include "util/version.hpp"       // или актуальный путь к заголовочному файлу с util::Version
+#include "widgets/toggleSwitch.hpp" // или актуальный путь к виджету ToggleSwitch
 #include "home.hpp"
 #include "core/clipboard.hpp"
 #include "serialization/datamine.hpp"
 #include "serialization/manifest.hpp"
-#include "serialization/zod/IZOD.hpp"
 #include "theme.hpp"
-#include "ui/exportSettings.hpp"
 #include "util/debug.hpp"
 #include "widgets/button.hpp"
 #include "widgets/column.hpp"
@@ -15,7 +15,9 @@
 #include "widgets/scrollview.hpp"
 #include "widgets/text.hpp"
 #include "widgets/topNav.hpp"
-
+#include <algorithm>
+#include <ranges>
+#include <set>
 
 namespace ui {
 	void Home::State::initState() {
@@ -32,22 +34,24 @@ namespace ui {
 			if (localVersion < latestVersion) {
 				manifestUpdateAvailable = true;
 			} else {
-				serialization::NanokaData::get();
 				serialization::Datamine::get();
 				serialization::Proto::get();
 			}
 
-			// crypto::xorpad::initialSeed = std::stoull(serialization::Datamine::get().xorSeeds.at("Europe"), nullptr, 16);
-			// pcap.loadCapturePacketsFromFile();
-			pcap.exportSettings = &exportSettings;
 			auto &datamine = serialization::Datamine::get();
 			if (auto it = datamine.xorSeeds.find("Europe"); it != datamine.xorSeeds.end()) {
 				crypto::xorpad::initialSeed = std::stoull(it->second, nullptr, 16);
 			}
+
 			onEventUpdate = pcap.onEventUpdate.observe([this]() {
 				setState();
 			});
+
+			if (!manifestUpdateAvailable && crypto::xorpad::initialSeed.has_value()) {
+				pcap.listen();
+			}
 			setState([&]() {
+				isCapturing = !manifestUpdateAvailable && crypto::xorpad::initialSeed.has_value();
 				isLoading = false;
 			});
 		});
@@ -90,11 +94,15 @@ namespace ui {
 			util::serializable::toFile(*latestDatamine, serialization::dataminePath);
 			util::serializable::toFile(*latestProto, serialization::protoPath);
 
-			serialization::NanokaData::get();
 			serialization::Datamine::get();
 			serialization::Proto::get();
 
+			if (crypto::xorpad::initialSeed.has_value() && !isCapturing) {
+				pcap.listen();
+			}
+
 			setState([&]() {
+				isCapturing = crypto::xorpad::initialSeed.has_value();
 				isLoading = false;
 				manifestUpdateAvailable = false;
 			});
@@ -107,16 +115,21 @@ namespace ui {
 			isLoading = true;
 		});
 		auto task = std::thread([this]() {
-			serialization::NanokaData::get();
 			serialization::Datamine::get();
-			pcap.exportSettings = &exportSettings;
+
 			auto &datamine = serialization::Datamine::get();
 			if (auto it = datamine.xorSeeds.find("Europe"); it != datamine.xorSeeds.end()) {
 				crypto::xorpad::initialSeed = std::stoull(it->second, nullptr, 16);
 			}
 
 			serialization::Proto::get();
+
+			if (crypto::xorpad::initialSeed.has_value() && !isCapturing) {
+				pcap.listen();
+			}
+
 			setState([&]() {
+				isCapturing = crypto::xorpad::initialSeed.has_value();
 				isLoading = false;
 			});
 		});
@@ -248,9 +261,6 @@ namespace ui {
 									},
 								},
 							},
-							ui::ExportSettings{
-								.exportSettings = exportSettings,
-							},
 							Expander{
 								.title = "Export bases (JSON)",
 								.subtitle = std::format("Captured bases: {}", pcap.baseTracker.buildReport().bases.size()),
@@ -274,96 +284,6 @@ namespace ui {
 					},
 				},
 				TopNav::Page{
-					.name = "Agents",
-					.icon = pcap.agents.empty()//
-							  ? Child{}
-							  : FontIcon{
-									.font = FontStore::defaultIconsFilled,
-									.color = Theme::of(element).accent,
-									.icon = 0xe86c,
-								},
-					.badge = std::format("{}", pcap.agents.size()),
-					.content = ScrollView{
-						.key = IndexKey(1),
-						.scrollWidget{.padding = 8.f},
-						.spacing = 8.f,
-						.children = [&]() {
-							Children ret;
-
-							for (const auto &[index, agent]: pcap.agents | std::views::enumerate) {
-								ret.emplace_back(
-									Expander{
-										.title = std::format("Agent {}", index),
-										.subtitle = std::format("ID: {} Name: {} Level: {} Promotion: {} Weapon UID: {} Mindscape: {}", agent.id, agent.name(), agent.level, agent.promotion, agent.weaponUid, agent.mindscape),
-									}
-								);
-							}
-
-							return ret;
-						}(),
-					},
-				},
-				TopNav::Page{
-					.name = "Engines",
-					.icon = pcap.engines.empty()//
-							  ? Child{}
-							  : FontIcon{
-									.font = FontStore::defaultIconsFilled,
-									.color = Theme::of(element).accent,
-									.icon = 0xe86c,
-								},
-					.badge = std::format("{}", pcap.engines.size()),
-					.content = ScrollView{
-						.key = IndexKey(2),
-						.scrollWidget{.padding = 8.f},
-						.spacing = 8.f,
-						.children = [&]() {
-							Children ret;
-
-							for (const auto &[index, engine]: pcap.engines | std::views::enumerate) {
-								ret.emplace_back(
-									Expander{
-										.title = std::format("Engine {}", index),
-										.subtitle = std::format("ID: {} Name: {} UID: {} Level: {} Phase: {} Modification: {}", engine.id, engine.name(), engine.uid, engine.level, engine.phase, engine.modification),
-									}
-								);
-							}
-
-							return ret;
-						}(),
-					},
-				},
-				TopNav::Page{
-					.name = "Discs",
-					.icon = pcap.discs.empty()//
-							  ? Child{}
-							  : FontIcon{
-									.font = FontStore::defaultIconsFilled,
-									.color = Theme::of(element).accent,
-									.icon = 0xe86c,
-								},
-					.badge = std::format("{}", pcap.discs.size()),
-					.content = ScrollView{
-						.key = IndexKey(3),
-						.scrollWidget{.padding = 8.f},
-						.spacing = 8.f,
-						.children = [&]() {
-							Children ret;
-
-							for (const auto &[index, disc]: pcap.discs | std::views::enumerate) {
-								ret.emplace_back(
-									Expander{
-										.title = std::format("Disc {}", index),
-										.subtitle = std::format("ID: {} Level: {}, Rarity: {}, Slot: {}, Set: {}", disc.id, disc.level, disc.getRarity(), disc.getSlot(), disc.getSetName()),
-									}
-								);
-							}
-
-							return ret;
-						}(),
-					},
-				},
-				TopNav::Page{
 					.name = "Bases",
 					.icon = pcap.baseTracker.historyByBase.empty()
 							? Child{}
@@ -374,22 +294,41 @@ namespace ui {
 								},
 					.badge = std::format("{}", pcap.baseTracker.buildReport().bases.size()),
 					.content = ScrollView{
-						.key = IndexKey(4),
+						.key = IndexKey(1),
 						.scrollWidget{.padding = 8.f},
 						.spacing = 8.f,
 						.children = [&]() {
 							Children ret;
 							auto report = pcap.baseTracker.buildReport();
-							for (const auto &base : report.bases) {
+							for (const auto &base: report.bases) {
+								bool ignored = pcap.baseTracker.ignoredBaseIds.contains(base.base_id);
 								ret.emplace_back(
 									Expander{
 										.title = std::format("Base #{} {}", base.base_id, base.base_name),
-										.subtitle = std::format("Members: {} | History records: {}", base.member_count, base.records_count),
+										.subtitle = std::format("Members: {} | History records: {}{}",
+											base.member_count, base.records_count,
+											ignored ? " | IGNORED" : ""),
+										.action = ToggleSwitch{
+											.active = ignored,
+											.statePosition = ToggleSwitch::StatePosition::None,
+										.onToggle = [this, id = base.base_id](bool val) {
+											setState([&]() {
+												if (val) {
+													pcap.baseTracker.ignoredBaseIds.insert(id);
+													pcap.baseTracker.membersByBase.erase(id);
+													pcap.baseTracker.historyByBase.erase(id);
+													pcap.baseTracker.seenRecords.erase(id);
+												} else {
+													pcap.baseTracker.ignoredBaseIds.erase(id);
+												}
+											});
+										},
+										},
 										.content = Column{
 											.spacing = 4.f,
 											.children = [&]() {
 												Children rows;
-												for (const auto &rec : base.history) {
+												for (const auto &rec: base.history) {
 													std::string valStr = rec.coins.has_value()
 														? std::format("{} coins ({})", *rec.coins, rec.stage_name.value_or(""))
 														: (rec.top_percent.has_value()
