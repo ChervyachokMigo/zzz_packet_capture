@@ -163,7 +163,56 @@ struct Pcap {
 		for (const auto &p : capturedPackets.packets)
 			processPacket(p.data, p.timestamp, p.direction);
 	}
-
+inline void dumpUFS(const google::protobuf::UnknownFieldSet &ufs,
+                    std::ostream &out, int indent) {
+    auto pad = std::string(indent * 2, ' ');
+    for (int i = 0; i < ufs.field_count(); ++i) {
+        const auto &f = ufs.field(i);
+        switch (f.type()) {
+            case google::protobuf::UnknownField::TYPE_VARINT:
+                out << pad << f.number() << ": " << f.varint() << "\n";
+                break;
+            case google::protobuf::UnknownField::TYPE_FIXED32:
+                out << pad << f.number() << ": 0x"
+                    << std::hex << f.fixed32() << std::dec << "\n";
+                break;
+            case google::protobuf::UnknownField::TYPE_FIXED64:
+                out << pad << f.number() << ": 0x"
+                    << std::hex << f.fixed64() << std::dec << "\n";
+                break;
+            case google::protobuf::UnknownField::TYPE_LENGTH_DELIMITED: {
+                const auto &raw = f.length_delimited();
+                google::protobuf::UnknownFieldSet nested;
+                if (!raw.empty() && nested.ParseFromString(raw)
+                    && nested.field_count() > 0) {
+                    out << pad << f.number() << " {\n";
+                    dumpUFS(nested, out, indent + 1);
+                    out << pad << "}\n";
+                } else {
+                    // строка или бинарь — выводим как hex + printable
+                    out << pad << f.number() << " ["
+                        << raw.size() << "b]: ";
+                    bool printable = true;
+                    for (unsigned char c : raw)
+                        if (c < 0x20 || c > 0x7E) { printable = false; break; }
+                    if (printable && !raw.empty()) {
+                        out << "\"" << raw << "\"\n";
+                    } else {
+                        for (unsigned char c : raw) {
+                            static const char d[] = "0123456789ABCDEF";
+                            out << d[c >> 4] << d[c & 0xF];
+                        }
+                        out << "\n";
+                    }
+                }
+                break;
+            }
+            case google::protobuf::UnknownField::TYPE_GROUP:
+                out << pad << f.number() << " <group>\n";
+                break;
+        }
+    }
+}
 	inline void processMessageBody(std::span<const uint8_t> messageBytes, int64_t unixSeconds) {
 		if (messageBytes.size() < KCP::MessageHeader::size) return;
 		KCP::MessageHeader messageHeader = KCP::MessageHeader::fromBytes(messageBytes);
@@ -209,17 +258,50 @@ struct Pcap {
 		// }
 		parsedPackets.emplace_back(fields);
 
-		baseTracker.collectNicknames(*fields);
-		if (messageHeader.commandId == 275) {
-			baseTracker.parseBaseMembersPacket(*fields);
-			onEventUpdate.notify();
-		} else if (messageHeader.commandId == 5945) {
-			baseTracker.parseBaseRequestPacket(*fields);
-		} else if (messageHeader.commandId == 7835) {
-			if (baseTracker.parseBaseHistoryPacket(*fields)) {
-				onEventUpdate.notify();
-			}
-		}
+baseTracker.collectNicknames(*fields);
+
+// ── ВРЕМЕННАЯ ДИАГНОСТИКА ──────────────────────────────────────
+
+//if (decrypted.size() >= 300 ) {
+    //std::string fname = std::format("dump_cmd_{}.txt", messageHeader.commandId);
+    //std::ofstream dbg(fname, std::ios::app);
+    //if (dbg) {
+    //    dbg << "=== cmd " << messageHeader.commandId
+    //        << " (" << decrypted.size() << " bytes) ===\n";
+    //    dumpUFS(*fields, dbg, 0);
+    //    dbg << "\n";
+    //}
+//}
+
+{
+    auto beforeM = baseTracker.membersByBase.size();
+    size_t beforeH = 0;
+    for (auto &[_, v] : baseTracker.historyByBase) beforeH += v.size();
+
+    baseTracker.parseBaseMembersPacket(*fields);
+    baseTracker.parseBaseRequestPacket(*fields);
+    bool histAdded = baseTracker.parseBaseHistoryPacket(*fields);
+
+    size_t afterH = 0;
+    for (auto &[_, v] : baseTracker.historyByBase) afterH += v.size();
+
+    bool membersAdded = baseTracker.membersByBase.size() != beforeM;
+    bool historyAdded = histAdded || afterH != beforeH;
+
+    if (membersAdded || historyAdded) {
+        // Один раз логируем, какой cmd реально наполнил базу —
+        // чтобы ты при желании мог записать ID и потом вручную оптимизировать.
+        static std::set<uint16_t> loggedMembersCmds;
+        static std::set<uint16_t> loggedHistoryCmds;
+        if (membersAdded && loggedMembersCmds.insert(messageHeader.commandId).second)
+            debug::log("[base] members came from cmd {} (record this if you want to hardcode later)",
+                       messageHeader.commandId);
+        if (historyAdded && loggedHistoryCmds.insert(messageHeader.commandId).second)
+            debug::log("[base] history came from cmd {} (record this if you want to hardcode later)",
+                       messageHeader.commandId);
+        onEventUpdate.notify();
+    }
+}
 		
 	}
 
@@ -230,7 +312,10 @@ struct Pcap {
 		}
 	}
 
-	inline void processRawPacket(pcpp::RawPacket *rawPacket) {
+inline void processRawPacket(pcpp::RawPacket *rawPacket) {
+		static std::atomic<int> counter{0};
+		auto n = counter.fetch_add(1);
+		if (n < 5) debug::log("raw packet #{}", n);
 		pcpp::Packet parsedPacket(rawPacket);
 		auto *udpLayer = parsedPacket.getLayerOfType<pcpp::UdpLayer>();
 		if (!udpLayer) return;
@@ -241,13 +326,23 @@ struct Pcap {
 
 		bool outgoing = udpLayer->getDstPort() == 20501;
 		auto direction = outgoing ? serialization::Direction::outgoing : serialization::Direction::incoming;
-		processPacket(data, rawPacket->getPacketTimeStamp().tv_sec, direction);
 
+		// 1) сначала сохраняем пакет — он не должен теряться из-за ошибок парсинга
 		capturedPackets.packets.emplace_back(serialization::Packet{
 			.direction = direction,
 			.timestamp = rawPacket->getPacketTimeStamp().tv_sec,
 			.data = std::vector<uint8_t>(data.begin(), data.end()),
 		});
+
+		// 2) затем пытаемся распарсить; любая ошибка не должна вылетать из capture-thread
+		try {
+			processPacket(data, rawPacket->getPacketTimeStamp().tv_sec, direction);
+		} catch (const std::exception &e) {
+			debug::log("processPacket failed ({} bytes, {}): {}",
+			           data.size(),
+			           outgoing ? "outgoing" : "incoming",
+			           e.what());
+		}
 	}
 
 	inline void listen() {

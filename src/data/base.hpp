@@ -227,7 +227,12 @@ namespace data {
 		void parseBaseRequestPacket(const google::protobuf::UnknownFieldSet &ufs) {
 			for (int i = 0; i < ufs.field_count(); ++i) {
 				const auto &f = ufs.field(i);
-				if (f.number() == 13 && f.type() == google::protobuf::UnknownField::TYPE_VARINT) currentRequestedBase = static_cast<uint32_t>(f.varint());
+				if (f.number() != 13 || f.type() != google::protobuf::UnknownField::TYPE_VARINT) continue;
+				auto v = f.varint();
+				// base_id — реальный, обычно в диапазоне [100, 100000000]
+				// 339, 3, 1 — это НЕ base_id, это что-то другое в чужом пакете
+				if (v < 1000 || v > 100'000'000ULL) continue;
+				currentRequestedBase = static_cast<uint32_t>(v);
 			}
 		}
 
@@ -235,7 +240,8 @@ namespace data {
 			bool addedAny = false;
 			for (int i = 0; i < ufs.field_count(); ++i) {
 				const auto &f = ufs.field(i);
-				if (f.number() != 2 || f.type() != google::protobuf::UnknownField::TYPE_LENGTH_DELIMITED) continue;
+				if (f.type() != google::protobuf::UnknownField::TYPE_LENGTH_DELIMITED) continue;
+				if (f.number() != 2 && f.number() != 9) continue;
 				google::protobuf::UnknownFieldSet entryUfs;
 				if (!entryUfs.ParseFromString(f.length_delimited())) continue;
 				uint32_t modeId = 0, seq = 0;
@@ -249,14 +255,28 @@ namespace data {
 					else if (ef.number() == 4 && ef.type() == google::protobuf::UnknownField::TYPE_VARINT) seq = static_cast<uint32_t>(ef.varint());
 					else if (ef.number() == 5 && ef.type() == google::protobuf::UnknownField::TYPE_VARINT) uid = ef.varint();
 				}
-				if (uid == 0 || modeId == 0 || modeId == 4) continue;
+				// отсеиваем мусор от чужих пакетов
+				if (uid < 1'000'000'000ULL) continue;              // реальный HoYo uid >= 1e9
+				if (ts < 1'500'000'000ULL || ts > 2'500'000'000ULL) continue; // 2020..2049
+				// только штурм и шиюй (Бублик mode 5, служебные 4 и прочее — вон)
+				if (modeId != 2 && modeId != 3 && modeId != 6) continue;
+				if (uid == 0 || modeId == 0) continue;
 				std::vector<uint32_t> targetBases;
-				if (currentRequestedBase != 0 && (!membersByBase.contains(currentRequestedBase) || membersByBase.at(currentRequestedBase).contains(uid))) {
+
+				// 1) если открыта конкретная база и этот uid — её участник — привязываем туда
+				if (currentRequestedBase != 0
+					&& membersByBase.contains(currentRequestedBase)
+					&& membersByBase.at(currentRequestedBase).contains(uid)) {
 					targetBases.push_back(currentRequestedBase);
-				} else {
-					for (const auto &[bid, mMap] : membersByBase) if (mMap.contains(uid)) targetBases.push_back(bid);
-					if (targetBases.empty()) targetBases.push_back(0);
 				}
+				// 2) иначе ищем базу, где uid реально в списке участников
+				else {
+					for (const auto &[bid, mMap] : membersByBase)
+						if (mMap.contains(uid)) targetBases.push_back(bid);
+				}
+
+				// 3) если не нашли — пропускаем запись (не плодим base 0 / base 339)
+				if (targetBases.empty()) continue;
 				auto vs = readAllVarints(rawPayload);
 				uint64_t v1 = vs.size() >= 1 ? vs.at(0) : 0;
 				uint64_t v2 = vs.size() >= 2 ? vs.at(1) : 0;
