@@ -160,15 +160,15 @@ namespace data {
 					if (f.number() == 1 && f.varint() >= 1000000000ULL) uid1 = f.varint();
 					if (f.number() == 3 && f.varint() >= 1000000000ULL) uid3 = f.varint();
 				} else if (f.type() == google::protobuf::UnknownField::TYPE_LENGTH_DELIMITED) {
-					google::protobuf::UnknownFieldSet nested;
-					if (nested.ParseFromString(f.length_delimited())) {
-						collectNicknames(nested);
+					const auto &s = f.length_delimited();
+					if (!s.empty() && s.size() <= 64 && detail::isPrintableText(s)) {
+						if (f.number() == 2) str2 = s;
+						else if (f.number() == 4) str4 = s;
+						else if (f.number() == 5) str5 = s;
 					} else {
-						const auto &s = f.length_delimited();
-						if (!s.empty() && s.size() <= 64 && detail::isPrintableText(s)) {
-							if (f.number() == 2) str2 = s;
-							else if (f.number() == 4) str4 = s;
-							else if (f.number() == 5) str5 = s;
+						google::protobuf::UnknownFieldSet nested;
+						if (nested.ParseFromString(s) && nested.field_count() > 0) {
+							collectNicknames(nested);
 						}
 					}
 				}
@@ -329,6 +329,17 @@ namespace data {
 				}
 				if (auto hit = historyByBase.find(bid); hit != historyByBase.end()) {
 					info.history = hit->second;
+					for (auto &h : info.history) {
+						if (h.nickname.empty()) {
+							if (auto nit = nicknames.find(h.uid); nit != nicknames.end()) {
+								h.nickname = nit->second;
+							} else if (auto mit = membersByBase.find(bid); mit != membersByBase.end()) {
+								if (auto mm = mit->second.find(h.uid); mm != mit->second.end()) {
+									h.nickname = mm->second.nickname;
+								}
+							}
+						}
+					}
 					std::sort(info.history.begin(), info.history.end(), [](const BaseHistoryEntry &a, const BaseHistoryEntry &b) { return a.timestamp > b.timestamp; });
 				}
 				info.member_count = info.members.size();

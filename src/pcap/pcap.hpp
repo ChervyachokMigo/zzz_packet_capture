@@ -182,8 +182,11 @@ inline void dumpUFS(const google::protobuf::UnknownFieldSet &ufs,
                 break;
             case google::protobuf::UnknownField::TYPE_LENGTH_DELIMITED: {
                 const auto &raw = f.length_delimited();
+                const bool printable = !raw.empty() && std::all_of(raw.begin(), raw.end(), [](unsigned char c) {
+                    return c >= 0x20 && c <= 0x7E;
+                });
                 google::protobuf::UnknownFieldSet nested;
-                if (!raw.empty() && nested.ParseFromString(raw)
+                if (!printable && !raw.empty() && nested.ParseFromString(raw)
                     && nested.field_count() > 0) {
                     out << pad << f.number() << " {\n";
                     dumpUFS(nested, out, indent + 1);
