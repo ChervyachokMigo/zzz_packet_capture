@@ -195,10 +195,7 @@ inline void dumpUFS(const google::protobuf::UnknownFieldSet &ufs,
                     // строка или бинарь — выводим как hex + printable
                     out << pad << f.number() << " ["
                         << raw.size() << "b]: ";
-                    bool printable = true;
-                    for (unsigned char c : raw)
-                        if (c < 0x20 || c > 0x7E) { printable = false; break; }
-                    if (printable && !raw.empty()) {
+                    if (printable) {
                         out << "\"" << raw << "\"\n";
                     } else {
                         for (unsigned char c : raw) {

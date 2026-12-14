@@ -151,6 +151,7 @@ namespace data {
 		std::map<uint32_t, std::vector<BaseHistoryEntry>> historyByBase;
 		std::map<uint32_t, std::set<std::tuple<uint64_t, uint32_t, uint64_t, uint32_t>>> seenRecords;
 		std::set<uint32_t> ignoredBaseIds;
+		std::vector<BaseHistoryEntry> pendingHistory;
 		void collectNicknames(const google::protobuf::UnknownFieldSet &ufs) {
 			uint64_t uid1 = 0, uid3 = 0;
 			std::string str2, str4, str5;
@@ -177,7 +178,33 @@ namespace data {
 			if (uid1 != 0 && !str4.empty()) nicknames[uid1] = str4;
 			if (uid3 != 0 && !str5.empty()) nicknames[uid3] = str5;
 		}
-
+		void flushPendingHistory() {
+			if (pendingHistory.empty()) return;
+			std::vector<BaseHistoryEntry> stillPending;
+			for (auto &entry : pendingHistory) {
+				std::vector<uint32_t> targetBases;
+				for (const auto &[bid, mMap] : membersByBase) {
+					if (mMap.contains(entry.uid)) targetBases.push_back(bid);
+				}
+				if (targetBases.empty()) {
+					stillPending.push_back(std::move(entry));
+					continue;
+				}
+				for (uint32_t bid : targetBases) {
+					if (ignoredBaseIds.contains(bid)) continue;
+					auto key = std::make_tuple(entry.uid, entry.seq, entry.timestamp, entry.mode_id);
+					if (seenRecords[bid].contains(key)) continue;
+					seenRecords[bid].insert(key);
+					BaseHistoryEntry copy = entry;
+					if (membersByBase.at(bid).contains(entry.uid)) {
+						copy.note = membersByBase.at(bid).at(entry.uid).note;
+						if (copy.nickname.empty()) copy.nickname = membersByBase.at(bid).at(entry.uid).nickname;
+					}
+					historyByBase[bid].push_back(std::move(copy));
+				}
+			}
+			pendingHistory = std::move(stillPending);
+		}
 		void parseBaseMembersPacket(const google::protobuf::UnknownFieldSet &ufs) {
 			for (int i = 0; i < ufs.field_count(); ++i) {
 				const auto &f = ufs.field(i);
@@ -222,6 +249,7 @@ namespace data {
 					membersByBase[baseId][m.uid] = std::move(m);
 				}
 			}
+			flushPendingHistory();
 		}
 
 		void parseBaseRequestPacket(const google::protobuf::UnknownFieldSet &ufs) {
@@ -275,8 +303,6 @@ namespace data {
 						if (mMap.contains(uid)) targetBases.push_back(bid);
 				}
 
-				// 3) если не нашли — пропускаем запись (не плодим base 0 / base 339)
-				if (targetBases.empty()) continue;
 				auto vs = readAllVarints(rawPayload);
 				uint64_t v1 = vs.size() >= 1 ? vs.at(0) : 0;
 				uint64_t v2 = vs.size() >= 2 ? vs.at(1) : 0;
@@ -294,6 +320,11 @@ namespace data {
 					if (!vs.empty()) baseEntry.score = *std::max_element(vs.begin(), vs.end());
 				} else {
 					baseEntry.mode = std::format("Режим {}", modeId);
+				}
+
+				if (targetBases.empty()) {
+					pendingHistory.push_back(std::move(baseEntry));
+					continue;
 				}
 				for (uint32_t bid : targetBases) {
 					if (ignoredBaseIds.contains(bid)) continue;
