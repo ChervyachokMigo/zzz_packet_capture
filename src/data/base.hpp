@@ -55,6 +55,7 @@ namespace data {
 		uint32_t role = 0;
 		uint64_t joined_ts = 0;
 		std::string joined_at;
+		uint32_t avatar_id = 0;
 	};
 
 	struct BaseHistoryEntry {
@@ -230,6 +231,7 @@ namespace data {
 									auto s = mf.length_delimited();
 									if (detail::isPrintableText(s)) m.note = s;
 								}
+								else if (mf.number() == 3 && mf.type() == google::protobuf::UnknownField::TYPE_VARINT) m.avatar_id = static_cast<uint32_t>(mf.varint());
 								else if (mf.number() == 4 && mf.type() == google::protobuf::UnknownField::TYPE_VARINT) { m.joined_ts = mf.varint(); m.joined_at = formatUnixTime(m.joined_ts); }
 							}
 							if (m.uid >= 1000000000ULL) parsedMembers.push_back(std::move(m));

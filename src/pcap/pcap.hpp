@@ -262,16 +262,16 @@ baseTracker.collectNicknames(*fields);
 
 // ── ВРЕМЕННАЯ ДИАГНОСТИКА ──────────────────────────────────────
 
-//if (decrypted.size() >= 300 ) {
-    //std::string fname = std::format("dump_cmd_{}.txt", messageHeader.commandId);
-    //std::ofstream dbg(fname, std::ios::app);
-    //if (dbg) {
-    //    dbg << "=== cmd " << messageHeader.commandId
-    //        << " (" << decrypted.size() << " bytes) ===\n";
-    //    dumpUFS(*fields, dbg, 0);
-    //    dbg << "\n";
-    //}
-//}
+// if (decrypted.size() >= 300 ) {
+//     std::string fname = std::format("dump_cmd_{}.txt", messageHeader.commandId);
+//     std::ofstream dbg(fname, std::ios::app);
+//     if (dbg) {
+//        dbg << "=== cmd " << messageHeader.commandId
+//            << " (" << decrypted.size() << " bytes) ===\n";
+//        dumpUFS(*fields, dbg, 0);
+//        dbg << "\n";
+//     }
+// }
 
 {
     auto beforeM = baseTracker.membersByBase.size();
