@@ -146,7 +146,8 @@ namespace data {
 	}
 	struct BaseTracker {
 		uint32_t currentRequestedBase = 0;
-		std::unordered_map<uint64_t, std::string> nicknames;
+std::unordered_map<uint64_t, std::string> nicknames;
+std::unordered_map<uint64_t, uint32_t> avatarsByUid;
 		std::map<uint32_t, std::string> baseNames;
 		std::map<uint32_t, std::map<uint64_t, BaseMember>> membersByBase;
 		std::map<uint32_t, std::vector<BaseHistoryEntry>> historyByBase;
@@ -206,54 +207,144 @@ namespace data {
 			}
 			pendingHistory = std::move(stillPending);
 		}
-		void parseBaseMembersPacket(const google::protobuf::UnknownFieldSet &ufs) {
-			for (int i = 0; i < ufs.field_count(); ++i) {
-				const auto &f = ufs.field(i);
-				if (f.type() != google::protobuf::UnknownField::TYPE_LENGTH_DELIMITED) continue;
-				google::protobuf::UnknownFieldSet container;
-				if (!container.ParseFromString(f.length_delimited())) continue;
-				uint32_t baseId = 0;
-				std::string bName;
-				std::vector<BaseMember> parsedMembers;
-				for (int j = 0; j < container.field_count(); ++j) {
-					const auto &cf = container.field(j);
-					if (cf.number() == 1 && cf.type() == google::protobuf::UnknownField::TYPE_VARINT) {
-						baseId = static_cast<uint32_t>(cf.varint());
-					} else if (cf.type() == google::protobuf::UnknownField::TYPE_LENGTH_DELIMITED) {
-						google::protobuf::UnknownFieldSet mUfs;
-						if (cf.number() == 2 && mUfs.ParseFromString(cf.length_delimited())) {
-							BaseMember m{};
-							for (int k = 0; k < mUfs.field_count(); ++k) {
-								const auto &mf = mUfs.field(k);
-								if (mf.number() == 1 && mf.type() == google::protobuf::UnknownField::TYPE_VARINT) m.uid = mf.varint();
-								else if (mf.number() == 2 && mf.type() == google::protobuf::UnknownField::TYPE_VARINT) m.role = static_cast<uint32_t>(mf.varint());
-								else if (mf.number() == 3 && mf.type() == google::protobuf::UnknownField::TYPE_LENGTH_DELIMITED) {
-									auto s = mf.length_delimited();
-									if (detail::isPrintableText(s)) m.note = s;
-								}
-								else if (mf.number() == 3 && mf.type() == google::protobuf::UnknownField::TYPE_VARINT) m.avatar_id = static_cast<uint32_t>(mf.varint());
-								else if (mf.number() == 4 && mf.type() == google::protobuf::UnknownField::TYPE_VARINT) { m.joined_ts = mf.varint(); m.joined_at = formatUnixTime(m.joined_ts); }
-							}
-							if (m.uid >= 1000000000ULL) parsedMembers.push_back(std::move(m));
-						} else if (cf.number() != 2 && bName.empty() && !cf.length_delimited().empty()
-								&& cf.length_delimited().size() <= 64
-								&& detail::isPrintableText(cf.length_delimited())) {
-							bName = cf.length_delimited();
-						}
-					}
-				}
-				if (baseId == 0 || parsedMembers.empty()) continue;
-				if (ignoredBaseIds.contains(baseId)) continue;
-				if (!bName.empty()) baseNames[baseId] = bName;
-				else baseNames.try_emplace(baseId, "");
-				for (auto &m : parsedMembers) {
-					if (auto it = nicknames.find(m.uid); it != nicknames.end()) m.nickname = it->second;
-					membersByBase[baseId][m.uid] = std::move(m);
-				}
-			}
-			flushPendingHistory();
-		}
+void parseBaseMembersPacket(const google::protobuf::UnknownFieldSet &ufs) {
+    for (int i = 0; i < ufs.field_count(); ++i) {
+        const auto &f = ufs.field(i);
+        if (f.type() != google::protobuf::UnknownField::TYPE_LENGTH_DELIMITED) continue;
+        google::protobuf::UnknownFieldSet container;
+        if (!container.ParseFromString(f.length_delimited())) continue;
 
+        uint32_t baseId = 0;
+        std::string bName;
+        std::vector<BaseMember> parsedMembers;
+
+        // Определяем формат:
+        //  старый:  container.1 = baseId (VARINT), container.2 = member UFS
+        //  cmd 425: container.1 = profile (LENGTH_DELIMITED), container.3 = ts,
+        //           container.5 = note, container.6 = stats
+        bool isCmd425 = false;
+        for (int j = 0; j < container.field_count(); ++j) {
+            const auto &cf = container.field(j);
+            if (cf.number() == 1 && cf.type() == google::protobuf::UnknownField::TYPE_LENGTH_DELIMITED) {
+                isCmd425 = true;
+                break;
+            }
+        }
+
+        if (isCmd425) {
+            BaseMember m{};
+            for (int j = 0; j < container.field_count(); ++j) {
+                const auto &cf = container.field(j);
+                if (cf.number() == 1 && cf.type() == google::protobuf::UnknownField::TYPE_LENGTH_DELIMITED) {
+                    google::protobuf::UnknownFieldSet profile;
+                    if (profile.ParseFromString(cf.length_delimited())) {
+                        for (int k = 0; k < profile.field_count(); ++k) {
+                            const auto &mf = profile.field(k);
+                            if (mf.number() == 1 && mf.type() == google::protobuf::UnknownField::TYPE_VARINT) {
+                                m.uid = mf.varint();
+                            } else if (mf.number() == 2 && mf.type() == google::protobuf::UnknownField::TYPE_LENGTH_DELIMITED) {
+                                auto s = mf.length_delimited();
+                                if (detail::isPrintableText(s)) m.nickname = s;
+                            } else if (mf.number() == 3 && mf.type() == google::protobuf::UnknownField::TYPE_VARINT) {
+                                m.avatar_id = static_cast<uint32_t>(mf.varint());
+                            }
+                        }
+                    }
+                } else if (cf.number() == 3 && cf.type() == google::protobuf::UnknownField::TYPE_VARINT) {
+                    if (m.joined_ts == 0) {
+                        m.joined_ts = cf.varint();
+                        m.joined_at = formatUnixTime(m.joined_ts);
+                    }
+                } else if (cf.number() == 5 && cf.type() == google::protobuf::UnknownField::TYPE_LENGTH_DELIMITED) {
+                    auto s = cf.length_delimited();
+                    if (detail::isPrintableText(s)) m.note = s;
+                }
+            }
+if (m.uid < 1000000000ULL) continue;
+if (auto it = nicknames.find(m.uid); it != nicknames.end() && m.nickname.empty())
+    m.nickname = it->second;
+if (m.avatar_id != 0) avatarsByUid[m.uid] = m.avatar_id;   // ← новая строка
+
+            // У cmd 425 нет baseId — берём текущую запрошенную базу
+            uint32_t bid = currentRequestedBase;
+            if (bid != 0) {
+                if (ignoredBaseIds.contains(bid)) continue;
+                parsedMembers.push_back(std::move(m));
+                baseId = bid;
+            } else {
+                // baseId неизвестен — обновляем существующего участника по uid во всех базах
+                for (auto &[b, mmap] : membersByBase) {
+                    if (auto it = mmap.find(m.uid); it != mmap.end()) {
+                        it->second.avatar_id = m.avatar_id;
+                        if (!m.note.empty()) it->second.note = m.note;
+                        if (!m.nickname.empty()) it->second.nickname = m.nickname;
+                        if (m.joined_ts != 0) {
+                            it->second.joined_ts = m.joined_ts;
+                            it->second.joined_at = m.joined_at;
+                        }
+                    }
+                }
+                continue;
+            }
+        } else {
+            // старый формат — без изменений
+            for (int j = 0; j < container.field_count(); ++j) {
+                const auto &cf = container.field(j);
+                if (cf.number() == 1 && cf.type() == google::protobuf::UnknownField::TYPE_VARINT) {
+                    baseId = static_cast<uint32_t>(cf.varint());
+                } else if (cf.type() == google::protobuf::UnknownField::TYPE_LENGTH_DELIMITED) {
+                    google::protobuf::UnknownFieldSet mUfs;
+                    if (cf.number() == 2 && mUfs.ParseFromString(cf.length_delimited())) {
+                        BaseMember m{};
+                        for (int k = 0; k < mUfs.field_count(); ++k) {
+                            const auto &mf = mUfs.field(k);
+                            if (mf.number() == 1 && mf.type() == google::protobuf::UnknownField::TYPE_VARINT) m.uid = mf.varint();
+                            else if (mf.number() == 2 && mf.type() == google::protobuf::UnknownField::TYPE_VARINT) m.role = static_cast<uint32_t>(mf.varint());
+                            else if (mf.number() == 3 && mf.type() == google::protobuf::UnknownField::TYPE_LENGTH_DELIMITED) {
+                                auto s = mf.length_delimited();
+                                if (detail::isPrintableText(s)) m.note = s;
+                            }
+                            else if (mf.number() == 3 && mf.type() == google::protobuf::UnknownField::TYPE_VARINT)
+                                m.avatar_id = static_cast<uint32_t>(mf.varint());
+                            else if (mf.number() == 4 && mf.type() == google::protobuf::UnknownField::TYPE_VARINT) {
+                                m.joined_ts = mf.varint();
+                                m.joined_at = formatUnixTime(m.joined_ts);
+                            }
+                        }
+if (m.uid >= 1000000000ULL) {
+    if (m.avatar_id == 0) {
+        if (auto it = avatarsByUid.find(m.uid); it != avatarsByUid.end())
+            m.avatar_id = it->second;
+    }
+    parsedMembers.push_back(std::move(m));
+}
+                    } else if (cf.number() != 2 && bName.empty() && !cf.length_delimited().empty()
+                            && cf.length_delimited().size() <= 64
+                            && detail::isPrintableText(cf.length_delimited())) {
+                        bName = cf.length_delimited();
+                    }
+                }
+            }
+        }
+
+        if (baseId == 0 || parsedMembers.empty()) continue;
+        if (ignoredBaseIds.contains(baseId)) continue;
+        if (!bName.empty()) baseNames[baseId] = bName;
+        else baseNames.try_emplace(baseId, "");
+		for (auto &m : parsedMembers) {
+			if (auto it = nicknames.find(m.uid); it != nicknames.end() && m.nickname.empty()) m.nickname = it->second;
+			auto &slot = membersByBase[baseId][m.uid];
+			uint32_t old_avatar = slot.avatar_id;
+			slot = std::move(m);
+			if (slot.avatar_id == 0) {
+				if (old_avatar != 0) slot.avatar_id = old_avatar;
+				else if (auto it = avatarsByUid.find(slot.uid); it != avatarsByUid.end())
+					slot.avatar_id = it->second;
+			}
+		}
+    }
+    flushPendingHistory();
+}
 		void parseBaseRequestPacket(const google::protobuf::UnknownFieldSet &ufs) {
 			for (int i = 0; i < ufs.field_count(); ++i) {
 				const auto &f = ufs.field(i);
@@ -354,11 +445,15 @@ namespace data {
 				if (ignoredBaseIds.contains(bid)) continue;
 				BaseInfo info{ .base_id = bid, .base_name = baseNames.contains(bid) ? baseNames.at(bid) : "" };
 				if (auto mit = membersByBase.find(bid); mit != membersByBase.end()) {
-					for (const auto &[uid, m] : mit->second) {
-						BaseMember copy = m;
-						if (copy.nickname.empty() && nicknames.contains(uid)) copy.nickname = nicknames.at(uid);
-						info.members.push_back(std::move(copy));
-					}
+for (const auto &[uid, m] : mit->second) {
+    BaseMember copy = m;
+    if (copy.nickname.empty() && nicknames.contains(uid)) copy.nickname = nicknames.at(uid);
+    if (copy.avatar_id == 0) {
+        if (auto it = avatarsByUid.find(uid); it != avatarsByUid.end())
+            copy.avatar_id = it->second;
+    }
+    info.members.push_back(std::move(copy));
+}
 				}
 				if (auto hit = historyByBase.find(bid); hit != historyByBase.end()) {
 					info.history = hit->second;
